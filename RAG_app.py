@@ -1,28 +1,40 @@
-####################################################################
-#                         import
-####################################################################
+"""
+Production-Ready RAG Chatbot powered by LangChain, Streamlit, Chroma, OpenAI, Google Gemini & HuggingFace
+"""
 
 import warnings
-
 warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
 
-import os, glob
+import os
+import glob
+import shutil
 from pathlib import Path
+from dotenv import load_dotenv
 
-# Import openai and google_genai as main LLM services
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+# Load environment variables from .env file if available
+load_dotenv()
 
-# langchain prompts, memory, chains...
-from langchain.prompts import PromptTemplate, ChatPromptTemplate
-from langchain.chains import ConversationalRetrievalChain
-from langchain.memory import ConversationBufferMemory, ConversationSummaryBufferMemory
+import streamlit as st
 
-from langchain.schema import format_document
+# LangChain core & prompts with fallbacks
+try:
+    from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
+except ImportError:
+    from langchain.prompts import PromptTemplate, ChatPromptTemplate
 
+# Chains & Memory with fallbacks
+try:
+    from langchain.chains import ConversationalRetrievalChain
+except ImportError:
+    from langchain.chains.conversational_retrieval.base import ConversationalRetrievalChain
 
-# document loaders
+try:
+    from langchain.memory import ConversationBufferMemory, ConversationSummaryBufferMemory
+except ImportError:
+    from langchain_community.memory import ConversationBufferMemory, ConversationSummaryBufferMemory
+
+# Document loaders
 from langchain_community.document_loaders import (
     PyPDFLoader,
     TextLoader,
@@ -31,376 +43,180 @@ from langchain_community.document_loaders import (
     Docx2txtLoader,
 )
 
-# text_splitter
-from langchain.text_splitter import (
-    RecursiveCharacterTextSplitter,
-    CharacterTextSplitter,
-)
+# Text splitters with fallbacks
+try:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter, CharacterTextSplitter
+except ImportError:
+    from langchain.text_splitter import RecursiveCharacterTextSplitter, CharacterTextSplitter
 
-# OutputParser
-from langchain_core.output_parsers import StrOutputParser
+# Chroma Vectorstore (try langchain_chroma first, fallback to community)
+try:
+    from langchain_chroma import Chroma
+except ImportError:
+    from langchain_community.vectorstores import Chroma
 
-# Import chroma as the vector store
-from langchain_community.vectorstores import Chroma
+# Embeddings & LLM imports with graceful fallbacks
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 
-# Contextual_compression
-from langchain.retrievers.document_compressors import DocumentCompressorPipeline
-from langchain_community.document_transformers import (
-    EmbeddingsRedundantFilter,
-    LongContextReorder,
-)
-from langchain.retrievers.document_compressors import EmbeddingsFilter
-from langchain.retrievers import ContextualCompressionRetriever
+# HuggingFace imports (try langchain_huggingface first)
+try:
+    from langchain_huggingface import HuggingFaceEmbeddings, HuggingFaceEndpoint
+except ImportError:
+    from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings as HuggingFaceEmbeddings
+    from langchain_community.llms import HuggingFaceHub as HuggingFaceEndpoint
 
-# Cohere
-from langchain.retrievers.document_compressors import CohereRerank
-from langchain_community.llms import Cohere
+# Retrievers & Compression
+try:
+    from langchain.retrievers.document_compressors import DocumentCompressorPipeline, EmbeddingsFilter
+    from langchain.retrievers import ContextualCompressionRetriever
+except ImportError:
+    from langchain_community.retrievers import ContextualCompressionRetriever
 
-# HuggingFace
-from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings
-from langchain_community.llms import HuggingFaceHub
+try:
+    from langchain_community.document_transformers import EmbeddingsRedundantFilter, LongContextReorder
+except ImportError:
+    pass
 
-# Import streamlit
-import streamlit as st
+# Cohere Rerank
+try:
+    from langchain_cohere import CohereRerank
+except ImportError:
+    try:
+        from langchain_community.document_compressors import CohereRerank
+    except ImportError:
+        CohereRerank = None
+
 
 ####################################################################
-#              Config: LLM services, assistant language,...
+#                    Paths & Constants
 ####################################################################
-list_LLM_providers = [
-    ":rainbow[**OpenAI**]",
-    "**Google Generative AI**",
-    ":hugging_face: **HuggingFace**",
+BASE_DIR = Path(__file__).resolve().parent
+TMP_DIR = BASE_DIR.joinpath("data", "tmp")
+LOCAL_VECTOR_STORE_DIR = BASE_DIR.joinpath("data", "vector_stores")
+
+TMP_DIR.mkdir(parents=True, exist_ok=True)
+LOCAL_VECTOR_STORE_DIR.mkdir(parents=True, exist_ok=True)
+
+LIST_LLM_PROVIDERS = [
+    "OpenAI",
+    "Google Generative AI",
+    "HuggingFace",
 ]
 
-dict_welcome_message = {
-    "english": "How can I assist you today?",
-    "french": "Comment puis-je vous aider aujourd’hui ?",
-    "spanish": "¿Cómo puedo ayudarle hoy?",
-    "german": "Wie kann ich Ihnen heute helfen?",
-    "russian": "Чем я могу помочь вам сегодня?",
-    "chinese": "我今天能帮你什么？",
-    "arabic": "كيف يمكنني مساعدتك اليوم؟",
-    "portuguese": "Como posso ajudá-lo hoje?",
-    "italian": "Come posso assistervi oggi?",
-    "Japanese": "今日はどのようなご用件でしょうか?",
+EMBEDDING_OPTIONS = [
+    "Default (Matches Provider)",
+    "🤗 Local Sentence-Transformers (Free / Offline - all-MiniLM-L6-v2)",
+    "OpenAI Embeddings",
+    "Google Embeddings (text-embedding-004)",
+]
+
+DICT_WELCOME_MESSAGE = {
+    "English": "Hello! I am your RAG Assistant. Upload your documents or select an existing vector store to start asking questions.",
+    "French": "Bonjour ! Je suis votre assistant RAG. Téléchargez vos documents ou sélectionnez une base vectorielle existante pour poser vos questions.",
+    "Spanish": "¡Hola! Soy tu asistente RAG. Sube tus documentos o selecciona un almacén de vectores existente para comenzar.",
+    "German": "Hallo! Ich bin Ihr RAG-Assistent. Laden Sie Ihre Dokumente hoch oder wählen Sie einen bestehenden Vektorspeicher aus.",
+    "Arabic": "مرحبا! أنا مساعد RAG الخاص بك. قم بتحميل مستنداتك أو حدد متجر متجهات موجود للبدء.",
+    "Chinese": "你好！我是你的 RAG 助手。上传你的文档或选择已有的向量库开始提问。",
+    "Japanese": "こんにちは！RAGアシスタントです。ドキュメントをアップロードするか、既存のベクター保存を選択してください。",
 }
 
-list_retriever_types = [
-    "Cohere reranker",
-    "Contextual compression",
+LIST_RETRIEVER_TYPES = [
     "Vectorstore backed retriever",
+    "Contextual compression pipeline",
+    "Cohere reranker",
 ]
 
-TMP_DIR = Path(__file__).resolve().parent.joinpath("data", "tmp")
-LOCAL_VECTOR_STORE_DIR = (
-    Path(__file__).resolve().parent.joinpath("data", "vector_stores")
-)
 
 ####################################################################
-#            Create app interface with streamlit
+#                 Streamlit Session State Setup
 ####################################################################
-st.set_page_config(page_title="Chat With Your Data")
+def init_session_state():
+    """Safely initialize all persistent session state keys."""
+    if "openai_api_key" not in st.session_state:
+        st.session_state.openai_api_key = os.environ.get("OPENAI_API_KEY", "")
+    if "google_api_key" not in st.session_state:
+        st.session_state.google_api_key = os.environ.get("GOOGLE_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
+    if "hf_api_key" not in st.session_state:
+        st.session_state.hf_api_key = os.environ.get("HUGGINGFACEHUB_API_TOKEN", os.environ.get("HF_TOKEN", ""))
+    if "cohere_api_key" not in st.session_state:
+        st.session_state.cohere_api_key = os.environ.get("COHERE_API_KEY", "")
 
-st.title("🤖 RAG chatbot")
+    if "LLM_provider" not in st.session_state:
+        st.session_state.LLM_provider = "OpenAI"
+    if "selected_model" not in st.session_state:
+        st.session_state.selected_model = "gpt-4o-mini"
+    if "temperature" not in st.session_state:
+        st.session_state.temperature = 0.3
+    if "top_p" not in st.session_state:
+        st.session_state.top_p = 0.95
+    if "assistant_language" not in st.session_state:
+        st.session_state.assistant_language = "English"
+    if "retriever_type" not in st.session_state:
+        st.session_state.retriever_type = "Vectorstore backed retriever"
+    if "embedding_choice" not in st.session_state:
+        st.session_state.embedding_choice = EMBEDDING_OPTIONS[0]
 
-# API keys
-st.session_state.openai_api_key = ""
-st.session_state.google_api_key = ""
-st.session_state.cohere_api_key = ""
-st.session_state.hf_api_key = ""
-
-
-def expander_model_parameters(
-    LLM_provider="OpenAI",
-    text_input_API_key="OpenAI API Key - [Get an API key](https://platform.openai.com/account/api-keys)",
-    list_models=["gpt-3.5-turbo-0125", "gpt-3.5-turbo", "gpt-4-turbo-preview"],
-):
-    """Add a text_input (for API key) and a streamlit expander containing models and parameters."""
-    st.session_state.LLM_provider = LLM_provider
-
-    if LLM_provider == "OpenAI":
-        st.session_state.openai_api_key = st.text_input(
-            text_input_API_key,
-            type="password",
-            placeholder="insert your API key",
-        )
-        st.session_state.google_api_key = ""
-        st.session_state.hf_api_key = ""
-
-    if LLM_provider == "Google":
-        st.session_state.google_api_key = st.text_input(
-            text_input_API_key,
-            type="password",
-            placeholder="insert your API key",
-        )
-        st.session_state.openai_api_key = ""
-        st.session_state.hf_api_key = ""
-
-    if LLM_provider == "HuggingFace":
-        st.session_state.hf_api_key = st.text_input(
-            text_input_API_key,
-            type="password",
-            placeholder="insert your API key",
-        )
-        st.session_state.openai_api_key = ""
-        st.session_state.google_api_key = ""
-
-    with st.expander("**Models and parameters**"):
-        st.session_state.selected_model = st.selectbox(
-            f"Choose {LLM_provider} model", list_models
-        )
-
-        # model parameters
-        st.session_state.temperature = st.slider(
-            "temperature",
-            min_value=0.0,
-            max_value=1.0,
-            value=0.5,
-            step=0.1,
-        )
-        st.session_state.top_p = st.slider(
-            "top_p",
-            min_value=0.0,
-            max_value=1.0,
-            value=0.95,
-            step=0.05,
-        )
-
-
-def sidebar_and_documentChooser():
-    """Create the sidebar and the a tabbed pane: the first tab contains a document chooser (create a new vectorstore);
-    the second contains a vectorstore chooser (open an old vectorstore)."""
-
-    with st.sidebar:
-        st.caption(
-            "🚀 A retrieval augmented generation chatbot powered by 🔗 Langchain, Cohere, OpenAI, Google Generative AI and 🤗"
-        )
-        st.write("")
-
-        llm_chooser = st.radio(
-            "Select provider",
-            list_LLM_providers,
-            captions=[
-                "[OpenAI pricing page](https://openai.com/pricing)",
-                "Rate limit: 60 requests per minute.",
-                "**Free access.**",
-            ],
-        )
-
-        st.divider()
-        if llm_chooser == list_LLM_providers[0]:
-            expander_model_parameters(
-                LLM_provider="OpenAI",
-                text_input_API_key="OpenAI API Key - [Get an API key](https://platform.openai.com/account/api-keys)",
-                list_models=[
-                    "gpt-3.5-turbo-0125",
-                    "gpt-3.5-turbo",
-                    "gpt-4-turbo-preview",
-                ],
-            )
-
-        if llm_chooser == list_LLM_providers[1]:
-            expander_model_parameters(
-                LLM_provider="Google",
-                text_input_API_key="Google API Key - [Get an API key](https://makersuite.google.com/app/apikey)",
-                list_models=["gemini-pro"],
-            )
-        if llm_chooser == list_LLM_providers[2]:
-            expander_model_parameters(
-                LLM_provider="HuggingFace",
-                text_input_API_key="HuggingFace API key - [Get an API key](https://huggingface.co/settings/tokens)",
-                list_models=["mistralai/Mistral-7B-Instruct-v0.2"],
-            )
-        # Assistant language
-        st.write("")
-        st.session_state.assistant_language = st.selectbox(
-            f"Assistant language", list(dict_welcome_message.keys())
-        )
-
-        st.divider()
-        st.subheader("Retrievers")
-        retrievers = list_retriever_types
-        if st.session_state.selected_model == "gpt-3.5-turbo":
-            # for "gpt-3.5-turbo", we will not use the vectorstore backed retriever
-            # there is a high risk of exceeding the max tokens limit (4096).
-            retrievers = list_retriever_types[:-1]
-
-        st.session_state.retriever_type = st.selectbox(
-            f"Select retriever type", retrievers
-        )
-        st.write("")
-        if st.session_state.retriever_type == list_retriever_types[0]:  # Cohere
-            st.session_state.cohere_api_key = st.text_input(
-                "Coher API Key - [Get an API key](https://dashboard.cohere.com/api-keys)",
-                type="password",
-                placeholder="insert your API key",
-            )
-
-        st.write("\n\n")
-        st.write(
-            f"ℹ _Your {st.session_state.LLM_provider} API key, '{st.session_state.selected_model}' parameters, \
-            and {st.session_state.retriever_type} are only considered when loading or creating a vectorstore._"
-        )
-
-    # Tabbed Pane: Create a new Vectorstore | Open a saved Vectorstore
-
-    tab_new_vectorstore, tab_open_vectorstore = st.tabs(
-        ["Create a new Vectorstore", "Open a saved Vectorstore"]
-    )
-    with tab_new_vectorstore:
-        # 1. Select documnets
-        st.session_state.uploaded_file_list = st.file_uploader(
-            label="**Select documents**",
-            accept_multiple_files=True,
-            type=(["pdf", "txt", "docx", "csv"]),
-        )
-        # 2. Process documents
-        st.session_state.vector_store_name = st.text_input(
-            label="**Documents will be loaded, embedded and ingested into a vectorstore (Chroma dB). Please provide a valid dB name.**",
-            placeholder="Vectorstore name",
-        )
-        # 3. Add a button to process documnets and create a Chroma vectorstore
-
-        st.button("Create Vectorstore", on_click=chain_RAG_blocks)
-        try:
-            if st.session_state.error_message != "":
-                st.warning(st.session_state.error_message)
-        except:
-            pass
-
-    with tab_open_vectorstore:
-        # Open a saved Vectorstore
-        # https://github.com/streamlit/streamlit/issues/1019
-        st.write("Please select a Vectorstore:")
-        import tkinter as tk
-        from tkinter import filedialog
-
-        clicked = st.button("Vectorstore chooser")
-        root = tk.Tk()
-        root.withdraw()
-        root.wm_attributes("-topmost", 1)  # Make dialog appear on top of other windows
-
-        st.session_state.selected_vectorstore_name = ""
-
-        if clicked:
-            # Check inputs
-            error_messages = []
-            if (
-                not st.session_state.openai_api_key
-                and not st.session_state.google_api_key
-                and not st.session_state.hf_api_key
-            ):
-                error_messages.append(
-                    f"insert your {st.session_state.LLM_provider} API key"
-                )
-
-            if (
-                st.session_state.retriever_type == list_retriever_types[0]
-                and not st.session_state.cohere_api_key
-            ):
-                error_messages.append(f"insert your Cohere API key")
-
-            if len(error_messages) == 1:
-                st.session_state.error_message = "Please " + error_messages[0] + "."
-                st.warning(st.session_state.error_message)
-            elif len(error_messages) > 1:
-                st.session_state.error_message = (
-                    "Please "
-                    + ", ".join(error_messages[:-1])
-                    + ", and "
-                    + error_messages[-1]
-                    + "."
-                )
-                st.warning(st.session_state.error_message)
-
-            # if API keys are inserted, start loading Chroma index, then create retriever and ConversationalRetrievalChain
-            else:
-                selected_vectorstore_path = filedialog.askdirectory(master=root)
-
-                if selected_vectorstore_path == "":
-                    st.info("Please select a valid path.")
-
-                else:
-                    with st.spinner("Loading vectorstore..."):
-                        st.session_state.selected_vectorstore_name = (
-                            selected_vectorstore_path.split("/")[-1]
-                        )
-                        try:
-                            # 1. load Chroma vectorestore
-                            embeddings = select_embeddings_model()
-                            st.session_state.vector_store = Chroma(
-                                embedding_function=embeddings,
-                                persist_directory=selected_vectorstore_path,
-                            )
-
-                            # 2. create retriever
-                            st.session_state.retriever = create_retriever(
-                                vector_store=st.session_state.vector_store,
-                                embeddings=embeddings,
-                                retriever_type=st.session_state.retriever_type,
-                                base_retriever_search_type="similarity",
-                                base_retriever_k=16,
-                                compression_retriever_k=20,
-                                cohere_api_key=st.session_state.cohere_api_key,
-                                cohere_model="rerank-multilingual-v2.0",
-                                cohere_top_n=10,
-                            )
-
-                            # 3. create memory and ConversationalRetrievalChain
-                            (
-                                st.session_state.chain,
-                                st.session_state.memory,
-                            ) = create_ConversationalRetrievalChain(
-                                retriever=st.session_state.retriever,
-                                chain_type="stuff",
-                                language=st.session_state.assistant_language,
-                            )
-
-                            # 4. clear chat_history
-                            clear_chat_history()
-
-                            st.info(
-                                f"**{st.session_state.selected_vectorstore_name}** is loaded successfully."
-                            )
-
-                        except Exception as e:
-                            st.error(e)
+    if "chain" not in st.session_state:
+        st.session_state.chain = None
+    if "memory" not in st.session_state:
+        st.session_state.memory = None
+    if "vector_store" not in st.session_state:
+        st.session_state.vector_store = None
+    if "active_vectorstore_name" not in st.session_state:
+        st.session_state.active_vectorstore_name = ""
+    if "error_message" not in st.session_state:
+        st.session_state.error_message = ""
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
 
 
 ####################################################################
-#        Process documents and create vectorstor (Chroma dB)
+#                    Helper Functions
 ####################################################################
-def delte_temp_files():
-    """delete files from the './data/tmp' folder"""
+def delete_temp_files():
+    """Safely clear temp upload folder."""
     files = glob.glob(TMP_DIR.as_posix() + "/*")
     for f in files:
         try:
-            os.remove(f)
-        except:
+            if os.path.isfile(f):
+                os.remove(f)
+            elif os.path.isdir(f):
+                shutil.rmtree(f)
+        except Exception:
             pass
 
 
-def langchain_document_loader():
-    """
-    Crete documnet loaders for PDF, TXT and CSV files.
-    https://python.langchain.com/docs/modules/data_connection/document_loaders/file_directory
-    """
+def get_available_vectorstores():
+    """List all stored Chroma databases in data/vector_stores."""
+    stores = []
+    if LOCAL_VECTOR_STORE_DIR.exists():
+        for item in LOCAL_VECTOR_STORE_DIR.iterdir():
+            if item.is_dir() and not item.name.startswith("."):
+                stores.append(item.name)
+    return sorted(stores)
 
+
+def langchain_document_loader():
+    """Load documents from TMP_DIR using LangChain loaders."""
     documents = []
 
     txt_loader = DirectoryLoader(
-        TMP_DIR.as_posix(), glob="**/*.txt", loader_cls=TextLoader, show_progress=True
+        TMP_DIR.as_posix(), glob="**/*.txt", loader_cls=TextLoader, show_progress=False
     )
     documents.extend(txt_loader.load())
 
     pdf_loader = DirectoryLoader(
-        TMP_DIR.as_posix(), glob="**/*.pdf", loader_cls=PyPDFLoader, show_progress=True
+        TMP_DIR.as_posix(), glob="**/*.pdf", loader_cls=PyPDFLoader, show_progress=False
     )
     documents.extend(pdf_loader.load())
 
     csv_loader = DirectoryLoader(
-        TMP_DIR.as_posix(), glob="**/*.csv", loader_cls=CSVLoader, show_progress=True,
-        loader_kwargs={"encoding":"utf8"}
+        TMP_DIR.as_posix(),
+        glob="**/*.csv",
+        loader_cls=CSVLoader,
+        show_progress=False,
+        loader_kwargs={"encoding": "utf-8", "autodetect_encoding": True},
     )
     documents.extend(csv_loader.load())
 
@@ -408,330 +224,115 @@ def langchain_document_loader():
         TMP_DIR.as_posix(),
         glob="**/*.docx",
         loader_cls=Docx2txtLoader,
-        show_progress=True,
+        show_progress=False,
     )
     documents.extend(doc_loader.load())
+
     return documents
 
 
 def split_documents_to_chunks(documents):
-    """Split documents to chunks using RecursiveCharacterTextSplitter."""
-
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1600, chunk_overlap=200)
+    """Split documents into chunks using RecursiveCharacterTextSplitter."""
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=1000, chunk_overlap=150, add_start_index=True
+    )
     chunks = text_splitter.split_documents(documents)
     return chunks
 
 
 def select_embeddings_model():
-    """Select embeddings models: OpenAIEmbeddings or GoogleGenerativeAIEmbeddings."""
-    if st.session_state.LLM_provider == "OpenAI":
-        embeddings = OpenAIEmbeddings(api_key=st.session_state.openai_api_key)
+    """Dynamically select embeddings based on user choice & credentials."""
+    choice = st.session_state.embedding_choice
 
-    if st.session_state.LLM_provider == "Google":
-        embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/embedding-001", google_api_key=st.session_state.google_api_key
+    if "Local Sentence-Transformers" in choice:
+        return HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+
+    if choice == "OpenAI Embeddings" or (choice == EMBEDDING_OPTIONS[0] and st.session_state.LLM_provider == "OpenAI"):
+        api_key = st.session_state.openai_api_key
+        if not api_key:
+            raise ValueError("OpenAI API key is missing. Please enter it in the sidebar.")
+        return OpenAIEmbeddings(api_key=api_key)
+
+    if choice == "Google Embeddings (text-embedding-004)" or (choice == EMBEDDING_OPTIONS[0] and st.session_state.LLM_provider == "Google Generative AI"):
+        api_key = st.session_state.google_api_key
+        if not api_key:
+            raise ValueError("Google API key is missing. Please enter it in the sidebar.")
+        return GoogleGenerativeAIEmbeddings(
+            model="models/text-embedding-004", google_api_key=api_key
         )
 
-    if st.session_state.LLM_provider == "HuggingFace":
-        embeddings = HuggingFaceInferenceAPIEmbeddings(
-            api_key=st.session_state.hf_api_key, model_name="thenlper/gte-large"
-        )
+    # Hugging Face default or fallback
+    if st.session_state.hf_api_key:
+        return HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
-    return embeddings
+    # Final fallback: Local free embeddings
+    return HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
 
-def create_retriever(
-    vector_store,
-    embeddings,
-    retriever_type="Contextual compression",
-    base_retriever_search_type="semilarity",
-    base_retriever_k=16,
-    compression_retriever_k=20,
-    cohere_api_key="",
-    cohere_model="rerank-multilingual-v2.0",
-    cohere_top_n=10,
-):
-    """
-    create a retriever which can be a:
-        - Vectorstore backed retriever: this is the base retriever.
-        - Contextual compression retriever: We wrap the the base retriever in a ContextualCompressionRetriever.
-            The compressor here is a Document Compressor Pipeline, which splits documents
-            to smaller chunks, removes redundant documents, filters the top relevant documents,
-            and reorder the documents so that the most relevant are at beginning / end of the list.
-        - Cohere_reranker: CohereRerank endpoint is used to reorder the results based on relevance.
+def Vectorstore_backed_retriever(vectorstore, search_type="similarity", k=6):
+    """Create base vectorstore retriever."""
+    return vectorstore.as_retriever(
+        search_type=search_type, search_kwargs={"k": k}
+    )
 
-    Parameters:
-        vector_store: Chroma vector database.
-        embeddings: OpenAIEmbeddings or GoogleGenerativeAIEmbeddings.
 
-        retriever_type (str): in [Vectorstore backed retriever,Contextual compression,Cohere reranker]. default = Cohere reranker
+def create_compression_retriever(embeddings, base_retriever, chunk_size=500, k=8):
+    """Build a ContextualCompressionRetriever pipeline."""
+    splitter = CharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=50, separator=". ")
+    redundant_filter = EmbeddingsRedundantFilter(embeddings=embeddings)
+    relevant_filter = EmbeddingsFilter(embeddings=embeddings, k=k)
+    reordering = LongContextReorder()
 
-        base_retreiver_search_type: search_type in ["similarity", "mmr", "similarity_score_threshold"], default = similarity.
-        base_retreiver_k: The most similar vectors are returned (default k = 16).
+    pipeline_compressor = DocumentCompressorPipeline(
+        transformers=[splitter, redundant_filter, relevant_filter, reordering]
+    )
+    return ContextualCompressionRetriever(
+        base_compressor=pipeline_compressor, base_retriever=base_retriever
+    )
 
-        compression_retriever_k: top k documents returned by the compression retriever, default = 20
 
-        cohere_api_key: Cohere API key
-        cohere_model (str): model used by Cohere, in ["rerank-multilingual-v2.0","rerank-english-v2.0"]
-        cohere_top_n: top n documents returned bu Cohere, default = 10
+def CohereRerank_retriever(base_retriever, cohere_api_key, top_n=6):
+    """Build Cohere Reranker retriever."""
+    if not cohere_api_key:
+        raise ValueError("Cohere API Key is required for Cohere Reranker.")
+    if CohereRerank is None:
+        raise ValueError("CohereRerank is not installed.")
+    compressor = CohereRerank(
+        cohere_api_key=cohere_api_key, model="rerank-v3.5", top_n=top_n
+    )
+    return ContextualCompressionRetriever(
+        base_compressor=compressor, base_retriever=base_retriever
+    )
 
-    """
 
+def create_retriever(vector_store, embeddings, retriever_type="Vectorstore backed retriever"):
+    """Instantiate requested retriever type."""
     base_retriever = Vectorstore_backed_retriever(
-        vectorstore=vector_store,
-        search_type=base_retriever_search_type,
-        k=base_retriever_k,
-        score_threshold=None,
+        vectorstore=vector_store, search_type="similarity", k=8
     )
 
     if retriever_type == "Vectorstore backed retriever":
         return base_retriever
-
-    elif retriever_type == "Contextual compression":
-        compression_retriever = create_compression_retriever(
-            embeddings=embeddings,
-            base_retriever=base_retriever,
-            k=compression_retriever_k,
+    elif retriever_type == "Contextual compression pipeline":
+        return create_compression_retriever(
+            embeddings=embeddings, base_retriever=base_retriever, k=8
         )
-        return compression_retriever
-
     elif retriever_type == "Cohere reranker":
-        cohere_retriever = CohereRerank_retriever(
+        return CohereRerank_retriever(
             base_retriever=base_retriever,
-            cohere_api_key=cohere_api_key,
-            cohere_model=cohere_model,
-            top_n=cohere_top_n,
+            cohere_api_key=st.session_state.cohere_api_key,
+            top_n=6,
         )
-        return cohere_retriever
-    else:
-        pass
+    return base_retriever
 
 
-def Vectorstore_backed_retriever(
-    vectorstore, search_type="similarity", k=4, score_threshold=None
-):
-    """create a vectorsore-backed retriever
-    Parameters:
-        search_type: Defines the type of search that the Retriever should perform.
-            Can be "similarity" (default), "mmr", or "similarity_score_threshold"
-        k: number of documents to return (Default: 4)
-        score_threshold: Minimum relevance threshold for similarity_score_threshold (default=None)
-    """
-    search_kwargs = {}
-    if k is not None:
-        search_kwargs["k"] = k
-    if score_threshold is not None:
-        search_kwargs["score_threshold"] = score_threshold
-
-    retriever = vectorstore.as_retriever(
-        search_type=search_type, search_kwargs=search_kwargs
-    )
-    return retriever
-
-
-def create_compression_retriever(
-    embeddings, base_retriever, chunk_size=500, k=16, similarity_threshold=None
-):
-    """Build a ContextualCompressionRetriever.
-    We wrap the the base_retriever (a Vectorstore-backed retriever) in a ContextualCompressionRetriever.
-    The compressor here is a Document Compressor Pipeline, which splits documents
-    to smaller chunks, removes redundant documents, filters the top relevant documents,
-    and reorder the documents so that the most relevant are at beginning / end of the list.
-
-    Parameters:
-        embeddings: OpenAIEmbeddings or GoogleGenerativeAIEmbeddings.
-        base_retriever: a Vectorstore-backed retriever.
-        chunk_size (int): Docs will be splitted into smaller chunks using a CharacterTextSplitter with a default chunk_size of 500.
-        k (int): top k relevant documents to the query are filtered using the EmbeddingsFilter. default =16.
-        similarity_threshold : similarity_threshold of the  EmbeddingsFilter. default =None
-    """
-
-    # 1. splitting docs into smaller chunks
-    splitter = CharacterTextSplitter(
-        chunk_size=chunk_size, chunk_overlap=0, separator=". "
-    )
-
-    # 2. removing redundant documents
-    redundant_filter = EmbeddingsRedundantFilter(embeddings=embeddings)
-
-    # 3. filtering based on relevance to the query
-    relevant_filter = EmbeddingsFilter(
-        embeddings=embeddings, k=k, similarity_threshold=similarity_threshold
-    )
-
-    # 4. Reorder the documents
-
-    # Less relevant document will be at the middle of the list and more relevant elements at beginning / end.
-    # Reference: https://python.langchain.com/docs/modules/data_connection/retrievers/long_context_reorder
-    reordering = LongContextReorder()
-
-    # 5. create compressor pipeline and retriever
-    pipeline_compressor = DocumentCompressorPipeline(
-        transformers=[splitter, redundant_filter, relevant_filter, reordering]
-    )
-    compression_retriever = ContextualCompressionRetriever(
-        base_compressor=pipeline_compressor, base_retriever=base_retriever
-    )
-
-    return compression_retriever
-
-
-def CohereRerank_retriever(
-    base_retriever, cohere_api_key, cohere_model="rerank-multilingual-v2.0", top_n=10
-):
-    """Build a ContextualCompressionRetriever using CohereRerank endpoint to reorder the results
-    based on relevance to the query.
-
-    Parameters:
-       base_retriever: a Vectorstore-backed retriever
-       cohere_api_key: the Cohere API key
-       cohere_model: the Cohere model, in ["rerank-multilingual-v2.0","rerank-english-v2.0"], default = "rerank-multilingual-v2.0"
-       top_n: top n results returned by Cohere rerank. default = 10.
-    """
-
-    compressor = CohereRerank(
-        cohere_api_key=cohere_api_key, model=cohere_model, top_n=top_n
-    )
-
-    retriever_Cohere = ContextualCompressionRetriever(
-        base_compressor=compressor, base_retriever=base_retriever
-    )
-    return retriever_Cohere
-
-
-def chain_RAG_blocks():
-    """The RAG system is composed of:
-    - 1. Retrieval: includes document loaders, text splitter, vectorstore and retriever.
-    - 2. Memory.
-    - 3. Converstaional Retreival chain.
-    """
-    with st.spinner("Creating vectorstore..."):
-        # Check inputs
-        error_messages = []
-        if (
-            not st.session_state.openai_api_key
-            and not st.session_state.google_api_key
-            and not st.session_state.hf_api_key
-        ):
-            error_messages.append(
-                f"insert your {st.session_state.LLM_provider} API key"
-            )
-
-        if (
-            st.session_state.retriever_type == list_retriever_types[0]
-            and not st.session_state.cohere_api_key
-        ):
-            error_messages.append(f"insert your Cohere API key")
-        if not st.session_state.uploaded_file_list:
-            error_messages.append("select documents to upload")
-        if st.session_state.vector_store_name == "":
-            error_messages.append("provide a Vectorstore name")
-
-        if len(error_messages) == 1:
-            st.session_state.error_message = "Please " + error_messages[0] + "."
-        elif len(error_messages) > 1:
-            st.session_state.error_message = (
-                "Please "
-                + ", ".join(error_messages[:-1])
-                + ", and "
-                + error_messages[-1]
-                + "."
-            )
-        else:
-            st.session_state.error_message = ""
-            try:
-                # 1. Delete old temp files
-                delte_temp_files()
-
-                # 2. Upload selected documents to temp directory
-                if st.session_state.uploaded_file_list is not None:
-                    for uploaded_file in st.session_state.uploaded_file_list:
-                        error_message = ""
-                        try:
-                            temp_file_path = os.path.join(
-                                TMP_DIR.as_posix(), uploaded_file.name
-                            )
-                            with open(temp_file_path, "wb") as temp_file:
-                                temp_file.write(uploaded_file.read())
-                        except Exception as e:
-                            error_message += e
-                    if error_message != "":
-                        st.warning(f"Errors: {error_message}")
-
-                    # 3. Load documents with Langchain loaders
-                    documents = langchain_document_loader()
-
-                    # 4. Split documents to chunks
-                    chunks = split_documents_to_chunks(documents)
-                    # 5. Embeddings
-                    embeddings = select_embeddings_model()
-
-                    # 6. Create a vectorstore
-                    persist_directory = (
-                        LOCAL_VECTOR_STORE_DIR.as_posix()
-                        + "/"
-                        + st.session_state.vector_store_name
-                    )
-
-                    try:
-                        st.session_state.vector_store = Chroma.from_documents(
-                            documents=chunks,
-                            embedding=embeddings,
-                            persist_directory=persist_directory,
-                        )
-                        st.info(
-                            f"Vectorstore **{st.session_state.vector_store_name}** is created succussfully."
-                        )
-
-                        # 7. Create retriever
-                        st.session_state.retriever = create_retriever(
-                            vector_store=st.session_state.vector_store,
-                            embeddings=embeddings,
-                            retriever_type=st.session_state.retriever_type,
-                            base_retriever_search_type="similarity",
-                            base_retriever_k=16,
-                            compression_retriever_k=20,
-                            cohere_api_key=st.session_state.cohere_api_key,
-                            cohere_model="rerank-multilingual-v2.0",
-                            cohere_top_n=10,
-                        )
-
-                        # 8. Create memory and ConversationalRetrievalChain
-                        (
-                            st.session_state.chain,
-                            st.session_state.memory,
-                        ) = create_ConversationalRetrievalChain(
-                            retriever=st.session_state.retriever,
-                            chain_type="stuff",
-                            language=st.session_state.assistant_language,
-                        )
-
-                        # 9. Cclear chat_history
-                        clear_chat_history()
-
-                    except Exception as e:
-                        st.error(e)
-
-            except Exception as error:
-                st.error(f"An error occurred: {error}")
-
-
-####################################################################
-#                       Create memory
-####################################################################
-
-
-def create_memory(model_name="gpt-3.5-turbo", memory_max_token=None):
-    """Creates a ConversationSummaryBufferMemory for gpt-3.5-turbo
-    Creates a ConversationBufferMemory for the other models"""
-
-    if model_name == "gpt-3.5-turbo":
-        if memory_max_token is None:
-            memory_max_token = 1024  # max_tokens for 'gpt-3.5-turbo' = 4096
-        memory = ConversationSummaryBufferMemory(
-            max_token_limit=memory_max_token,
+def create_memory(model_name="gpt-4o-mini"):
+    """Create conversation memory."""
+    if "gpt" in model_name.lower():
+        return ConversationSummaryBufferMemory(
+            max_token_limit=1500,
             llm=ChatOpenAI(
-                model_name="gpt-3.5-turbo",
+                model_name=model_name,
                 openai_api_key=st.session_state.openai_api_key,
                 temperature=0.1,
             ),
@@ -740,135 +341,104 @@ def create_memory(model_name="gpt-3.5-turbo", memory_max_token=None):
             output_key="answer",
             input_key="question",
         )
-    else:
-        memory = ConversationBufferMemory(
-            return_messages=True,
-            memory_key="chat_history",
-            output_key="answer",
-            input_key="question",
-        )
-    return memory
+    return ConversationBufferMemory(
+        return_messages=True,
+        memory_key="chat_history",
+        output_key="answer",
+        input_key="question",
+    )
 
 
-####################################################################
-#          Create ConversationalRetrievalChain with memory
-####################################################################
-
-
-def answer_template(language="english"):
-    """Pass the standalone question along with the chat history and context
-    to the `LLM` wihch will answer."""
-
-    template = f"""Answer the question at the end, using only the following context (delimited by <context></context>).
-Your answer must be in the language at the end. 
+def answer_template(language="English"):
+    """Construct multi-lingual RAG prompt template."""
+    return f"""You are a helpful, professional AI assistant answering questions based strictly on the retrieved context below.
+If the context does not contain enough information to answer the question accurately, explain what is missing rather than hallucinating.
 
 <context>
 {{chat_history}}
 
-{{context}} 
+{{context}}
 </context>
 
 Question: {{question}}
 
-Language: {language}.
-"""
-    return template
+Respond in: {language}.
+Answer:"""
 
 
-def create_ConversationalRetrievalChain(
-    retriever,
-    chain_type="stuff",
-    language="english",
-):
-    """Create a ConversationalRetrievalChain.
-    First, it passes the follow-up question along with the chat history to an LLM which rephrases
-    the question and generates a standalone query.
-    This query is then sent to the retriever, which fetches relevant documents (context)
-    and passes them along with the standalone question and chat history to an LLM to answer.
-    """
-
-    # 1. Define the standalone_question prompt.
-    # Pass the follow-up question along with the chat history to the `condense_question_llm`
-    # which rephrases the question and generates a standalone question.
-
+def create_ConversationalRetrievalChain(retriever, language="English"):
+    """Build ConversationalRetrievalChain."""
     condense_question_prompt = PromptTemplate(
         input_variables=["chat_history", "question"],
-        template="""Given the following conversation and a follow up question, 
-rephrase the follow up question to be a standalone question, in its original language.\n\n
-Chat History:\n{chat_history}\n
-Follow Up Input: {question}\n
-Standalone question:""",
+        template="""Given the conversation history and a follow up question, rephrase the follow up question to be a standalone question in its original language.
+
+Chat History:
+{chat_history}
+
+Follow Up Input: {question}
+Standalone Question:""",
     )
 
-    # 2. Define the answer_prompt
-    # Pass the standalone question + the chat history + the context (retrieved documents)
-    # to the `LLM` wihch will answer
-
     answer_prompt = ChatPromptTemplate.from_template(answer_template(language=language))
-
-    # 3. Add ConversationSummaryBufferMemory for gpt-3.5, and ConversationBufferMemory for the other models
     memory = create_memory(st.session_state.selected_model)
 
-    # 4. Instantiate LLMs: standalone_query_generation_llm & response_generation_llm
-    if st.session_state.LLM_provider == "OpenAI":
-        standalone_query_generation_llm = ChatOpenAI(
+    provider = st.session_state.LLM_provider
+    model = st.session_state.selected_model
+    temp = st.session_state.temperature
+    top_p = st.session_state.top_p
+
+    if provider == "OpenAI":
+        if not st.session_state.openai_api_key:
+            raise ValueError("OpenAI API Key is missing. Please provide it in the sidebar.")
+        standalone_llm = ChatOpenAI(
+            api_key=st.session_state.openai_api_key, model=model, temperature=0.1
+        )
+        response_llm = ChatOpenAI(
             api_key=st.session_state.openai_api_key,
-            model=st.session_state.selected_model,
+            model=model,
+            temperature=temp,
+            model_kwargs={"top_p": top_p},
+        )
+    elif provider == "Google Generative AI":
+        if not st.session_state.google_api_key:
+            raise ValueError("Google Gemini API Key is missing. Please provide it in the sidebar.")
+        standalone_llm = ChatGoogleGenerativeAI(
+            google_api_key=st.session_state.google_api_key,
+            model=model,
             temperature=0.1,
         )
-        response_generation_llm = ChatOpenAI(
-            api_key=st.session_state.openai_api_key,
-            model=st.session_state.selected_model,
-            temperature=st.session_state.temperature,
-            model_kwargs={"top_p": st.session_state.top_p},
-        )
-    if st.session_state.LLM_provider == "Google":
-        standalone_query_generation_llm = ChatGoogleGenerativeAI(
+        response_llm = ChatGoogleGenerativeAI(
             google_api_key=st.session_state.google_api_key,
-            model=st.session_state.selected_model,
+            model=model,
+            temperature=temp,
+            top_p=top_p,
+        )
+    elif provider == "HuggingFace":
+        if not st.session_state.hf_api_key:
+            raise ValueError("HuggingFace API Key is missing. Please provide it in the sidebar.")
+        standalone_llm = HuggingFaceEndpoint(
+            repo_id=model,
+            huggingfacehub_api_token=st.session_state.hf_api_key,
             temperature=0.1,
-            convert_system_message_to_human=True,
+            max_new_tokens=512,
         )
-        response_generation_llm = ChatGoogleGenerativeAI(
-            google_api_key=st.session_state.google_api_key,
-            model=st.session_state.selected_model,
-            temperature=st.session_state.temperature,
-            top_p=st.session_state.top_p,
-            convert_system_message_to_human=True,
-        )
-
-    if st.session_state.LLM_provider == "HuggingFace":
-        standalone_query_generation_llm = HuggingFaceHub(
-            repo_id=st.session_state.selected_model,
+        response_llm = HuggingFaceEndpoint(
+            repo_id=model,
             huggingfacehub_api_token=st.session_state.hf_api_key,
-            model_kwargs={
-                "temperature": 0.1,
-                "top_p": 0.95,
-                "do_sample": True,
-                "max_new_tokens": 1024,
-            },
+            temperature=temp,
+            max_new_tokens=1024,
         )
-        response_generation_llm = HuggingFaceHub(
-            repo_id=st.session_state.selected_model,
-            huggingfacehub_api_token=st.session_state.hf_api_key,
-            model_kwargs={
-                "temperature": st.session_state.temperature,
-                "top_p": st.session_state.top_p,
-                "do_sample": True,
-                "max_new_tokens": 1024,
-            },
-        )
-
-    # 5. Create the ConversationalRetrievalChain
+    else:
+        raise ValueError(f"Unsupported provider: {provider}")
 
     chain = ConversationalRetrievalChain.from_llm(
         condense_question_prompt=condense_question_prompt,
         combine_docs_chain_kwargs={"prompt": answer_prompt},
-        condense_question_llm=standalone_query_generation_llm,
-        llm=response_generation_llm,
+        condense_question_llm=standalone_llm,
+        llm=response_llm,
         memory=memory,
         retriever=retriever,
-        chain_type=chain_type,
+        chain_type="stuff",
         verbose=False,
         return_source_documents=True,
     )
@@ -877,96 +447,377 @@ Standalone question:""",
 
 
 def clear_chat_history():
-    """clear chat history and memory."""
-    # 1. re-initialize messages
+    """Clear chat UI history and internal memory."""
     st.session_state.messages = [
         {
             "role": "assistant",
-            "content": dict_welcome_message[st.session_state.assistant_language],
+            "content": DICT_WELCOME_MESSAGE.get(
+                st.session_state.assistant_language, DICT_WELCOME_MESSAGE["English"]
+            ),
         }
     ]
-    # 2. Clear memory (history)
-    try:
-        st.session_state.memory.clear()
-    except:
-        pass
+    if st.session_state.memory is not None:
+        try:
+            st.session_state.memory.clear()
+        except Exception:
+            pass
 
 
-def get_response_from_LLM(prompt):
-    """invoke the LLM, get response, and display results (answer and source documents)."""
-    try:
-        # 1. Invoke LLM
-        response = st.session_state.chain.invoke({"question": prompt})
-        answer = response["answer"]
+def load_vectorstore_by_name(store_name):
+    """Load an existing vectorstore from local directory."""
+    store_path = LOCAL_VECTOR_STORE_DIR.joinpath(store_name)
+    if not store_path.exists():
+        raise FileNotFoundError(f"Vectorstore '{store_name}' does not exist at {store_path}")
 
-        if st.session_state.LLM_provider == "HuggingFace":
-            answer = answer[answer.find("\nAnswer: ") + len("\nAnswer: ") :]
+    embeddings = select_embeddings_model()
+    vector_store = Chroma(
+        embedding_function=embeddings, persist_directory=store_path.as_posix()
+    )
+    retriever = create_retriever(
+        vector_store=vector_store,
+        embeddings=embeddings,
+        retriever_type=st.session_state.retriever_type,
+    )
+    chain, memory = create_ConversationalRetrievalChain(
+        retriever=retriever, language=st.session_state.assistant_language
+    )
 
-        # 2. Display results
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        st.session_state.messages.append({"role": "assistant", "content": answer})
-        st.chat_message("user").write(prompt)
-        with st.chat_message("assistant"):
-            # 2.1. Display anwser:
-            st.markdown(answer)
+    st.session_state.vector_store = vector_store
+    st.session_state.chain = chain
+    st.session_state.memory = memory
+    st.session_state.active_vectorstore_name = store_name
+    clear_chat_history()
 
-            # 2.2. Display source documents:
-            with st.expander("**Source documents**"):
-                documents_content = ""
-                for document in response["source_documents"]:
-                    try:
-                        page = " (Page: " + str(document.metadata["page"]) + ")"
-                    except:
-                        page = ""
-                    documents_content += (
-                        "**Source: "
-                        + str(document.metadata["source"])
-                        + page
-                        + "**\n\n"
-                    )
-                    documents_content += document.page_content + "\n\n\n"
 
-                st.markdown(documents_content)
+def process_and_create_vectorstore(files, store_name):
+    """Ingest uploaded files and save Chroma vectorstore."""
+    delete_temp_files()
 
-    except Exception as e:
-        st.warning(e)
+    for uploaded_file in files:
+        file_path = TMP_DIR.joinpath(uploaded_file.name)
+        with open(file_path, "wb") as f:
+            f.write(uploaded_file.getbuffer())
+
+    documents = langchain_document_loader()
+    if not documents:
+        raise ValueError("No readable content could be extracted from uploaded files.")
+
+    chunks = split_documents_to_chunks(documents)
+    embeddings = select_embeddings_model()
+
+    persist_directory = LOCAL_VECTOR_STORE_DIR.joinpath(store_name).as_posix()
+
+    vector_store = Chroma.from_documents(
+        documents=chunks,
+        embedding=embeddings,
+        persist_directory=persist_directory,
+    )
+
+    retriever = create_retriever(
+        vector_store=vector_store,
+        embeddings=embeddings,
+        retriever_type=st.session_state.retriever_type,
+    )
+    chain, memory = create_ConversationalRetrievalChain(
+        retriever=retriever, language=st.session_state.assistant_language
+    )
+
+    st.session_state.vector_store = vector_store
+    st.session_state.chain = chain
+    st.session_state.memory = memory
+    st.session_state.active_vectorstore_name = store_name
+    clear_chat_history()
+
+    return len(documents), len(chunks)
 
 
 ####################################################################
-#                         Chatbot
+#                        UI Components
 ####################################################################
-def chatbot():
-    sidebar_and_documentChooser()
-    st.divider()
-    col1, col2 = st.columns([7, 3])
-    with col1:
-        st.subheader("Chat with your data")
-    with col2:
-        st.button("Clear Chat History", on_click=clear_chat_history)
+def apply_custom_css():
+    """Inject custom responsive CSS styling."""
+    st.markdown(
+        """
+        <style>
+        .main .block-container {
+            padding-top: 2rem;
+            padding-bottom: 3rem;
+            max-width: 1100px;
+        }
+        .stBadge {
+            background-color: #e0f2fe;
+            color: #0369a1;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-weight: 600;
+        }
+        .source-card {
+            background-color: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 12px;
+            margin-bottom: 8px;
+            font-size: 0.9em;
+        }
+        div[data-testid="stSidebarNav"] {
+            display: none;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    if "messages" not in st.session_state:
-        st.session_state["messages"] = [
-            {
-                "role": "assistant",
-                "content": dict_welcome_message[st.session_state.assistant_language],
-            }
-        ]
-    for msg in st.session_state.messages:
-        st.chat_message(msg["role"]).write(msg["content"])
 
-    if prompt := st.chat_input():
-        if (
-            not st.session_state.openai_api_key
-            and not st.session_state.google_api_key
-            and not st.session_state.hf_api_key
-        ):
-            st.info(
-                f"Please insert your {st.session_state.LLM_provider} API key to continue."
+def render_sidebar():
+    """Render the configuration sidebar."""
+    with st.sidebar:
+        st.header("⚙️ Configuration")
+        st.caption("Retrieve and Chat with your custom documents")
+        st.divider()
+
+        # LLM Provider Selection
+        provider = st.radio(
+            "Select LLM Provider",
+            LIST_LLM_PROVIDERS,
+            index=LIST_LLM_PROVIDERS.index(st.session_state.LLM_provider),
+        )
+        st.session_state.LLM_provider = provider
+
+        # Credentials & Model selection per provider
+        if provider == "OpenAI":
+            st.session_state.openai_api_key = st.text_input(
+                "OpenAI API Key",
+                value=st.session_state.openai_api_key,
+                type="password",
+                placeholder="sk-...",
             )
-            st.stop()
-        with st.spinner("Running..."):
-            get_response_from_LLM(prompt=prompt)
+            models = ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]
+            st.session_state.selected_model = st.selectbox(
+                "Select Model", models, index=0
+            )
+
+        elif provider == "Google Generative AI":
+            st.session_state.google_api_key = st.text_input(
+                "Google Gemini API Key",
+                value=st.session_state.google_api_key,
+                type="password",
+                placeholder="AIzaSy...",
+            )
+            models = ["gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.0-flash"]
+            st.session_state.selected_model = st.selectbox(
+                "Select Model", models, index=0
+            )
+
+        elif provider == "HuggingFace":
+            st.session_state.hf_api_key = st.text_input(
+                "HuggingFace Token",
+                value=st.session_state.hf_api_key,
+                type="password",
+                placeholder="hf_...",
+            )
+            models = [
+                "mistralai/Mistral-7B-Instruct-v0.2",
+                "meta-llama/Meta-Llama-3-8B-Instruct",
+                "HuggingFaceH4/zephyr-7b-beta",
+            ]
+            st.session_state.selected_model = st.selectbox(
+                "Select Model", models, index=0
+            )
+
+        with st.expander("🛠️ Advanced Settings & Hyperparameters"):
+            st.session_state.temperature = st.slider(
+                "Temperature", 0.0, 1.0, st.session_state.temperature, 0.05
+            )
+            st.session_state.top_p = st.slider(
+                "Top-P", 0.0, 1.0, st.session_state.top_p, 0.05
+            )
+            st.session_state.embedding_choice = st.selectbox(
+                "Embeddings Model", EMBEDDING_OPTIONS
+            )
+            st.session_state.assistant_language = st.selectbox(
+                "Assistant Response Language",
+                list(DICT_WELCOME_MESSAGE.keys()),
+                index=list(DICT_WELCOME_MESSAGE.keys()).index(
+                    st.session_state.assistant_language
+                ),
+            )
+
+        st.divider()
+        st.subheader("🔍 Retriever Options")
+        st.session_state.retriever_type = st.selectbox(
+            "Retriever Type",
+            LIST_RETRIEVER_TYPES,
+            index=LIST_RETRIEVER_TYPES.index(st.session_state.retriever_type),
+        )
+
+        if st.session_state.retriever_type == "Cohere reranker":
+            st.session_state.cohere_api_key = st.text_input(
+                "Cohere API Key",
+                value=st.session_state.cohere_api_key,
+                type="password",
+                placeholder="Insert Cohere key...",
+            )
+
+        st.write("")
+        if st.session_state.active_vectorstore_name:
+            st.success(f"🟢 Active DB: **{st.session_state.active_vectorstore_name}**")
+        else:
+            st.info("🔴 No Vectorstore active")
+
+
+def render_main_content():
+    """Render main body tabbed interface for ingestion and chat."""
+    st.title("🤖 Production RAG Chatbot")
+    st.caption("Powered by LangChain, Chroma Vector Store, OpenAI, Gemini & HuggingFace")
+
+    tab_chat, tab_new_store, tab_manage_stores = st.tabs(
+        ["💬 Chat Assistant", "➕ Create Vectorstore", "📂 Manage Vectorstores"]
+    )
+
+    # TAB 1: Chat Assistant
+    with tab_chat:
+        col_title, col_clear = st.columns([8, 2])
+        with col_title:
+            if st.session_state.active_vectorstore_name:
+                st.subheader(f"Chatting with: `{st.session_state.active_vectorstore_name}`")
+            else:
+                st.subheader("Chatting (No Vectorstore Loaded)")
+        with col_clear:
+            if st.button("🧹 Clear Chat", use_container_width=True):
+                clear_chat_history()
+                st.rerun()
+
+        if not st.session_state.messages:
+            clear_chat_history()
+
+        for msg in st.session_state.messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        if prompt := st.chat_input("Ask a question about your documents..."):
+            if st.session_state.chain is None:
+                st.warning(
+                    "⚠️ No active Vectorstore loaded. Please create a new Vectorstore or load an existing one in the tabs above."
+                )
+            else:
+                st.session_state.messages.append({"role": "user", "content": prompt})
+                with st.chat_message("user"):
+                    st.markdown(prompt)
+
+                with st.chat_message("assistant"):
+                    with st.spinner("Searching context & generating response..."):
+                        try:
+                            res = st.session_state.chain.invoke({"question": prompt})
+                            answer = res.get("answer", "")
+                            source_docs = res.get("source_documents", [])
+
+                            st.markdown(answer)
+                            st.session_state.messages.append(
+                                {"role": "assistant", "content": answer}
+                            )
+
+                            if source_docs:
+                                with st.expander(f"📑 View {len(source_docs)} Source Documents"):
+                                    for idx, doc in enumerate(source_docs, 1):
+                                        source_name = doc.metadata.get("source", "Unknown Source")
+                                        page_num = doc.metadata.get("page", None)
+                                        page_str = f" (Page {page_num + 1})" if page_num is not None else ""
+                                        
+                                        st.markdown(
+                                            f"**[{idx}] Source: {os.path.basename(source_name)}{page_str}**"
+                                        )
+                                        st.caption(doc.page_content[:400] + ("..." if len(doc.page_content) > 400 else ""))
+                                        st.divider()
+
+                        except Exception as e:
+                            st.error(f"Error generating answer: {str(e)}")
+
+    # TAB 2: Create Vectorstore
+    with tab_new_store:
+        st.subheader("Upload Documents & Build Chroma Vectorstore")
+
+        uploaded_files = st.file_uploader(
+            "Select Documents (PDF, TXT, DOCX, CSV)",
+            type=["pdf", "txt", "docx", "csv"],
+            accept_multiple_files=True,
+        )
+
+        store_name_input = st.text_input(
+            "Vectorstore Name",
+            placeholder="e.g., company_handbook_v1",
+            help="Give a unique identifier for this vector store collection.",
+        )
+
+        if st.button("🚀 Process & Ingest Vectorstore", type="primary", use_container_width=True):
+            if not uploaded_files:
+                st.error("Please upload at least one document.")
+            elif not store_name_input.strip():
+                st.error("Please enter a valid Vectorstore name.")
+            else:
+                with st.spinner("Extracting text, splitting chunks, generating embeddings..."):
+                    try:
+                        clean_name = store_name_input.strip().replace(" ", "_")
+                        doc_count, chunk_count = process_and_create_vectorstore(
+                            uploaded_files, clean_name
+                        )
+                        st.success(
+                            f"✅ Created Vectorstore **{clean_name}** successfully! ({doc_count} documents, {chunk_count} text chunks)"
+                        )
+                        st.info("Head over to the **💬 Chat Assistant** tab to start querying your data.")
+                    except Exception as err:
+                        st.error(f"Failed to create Vectorstore: {str(err)}")
+
+    # TAB 3: Manage Vectorstores
+    with tab_manage_stores:
+        st.subheader("Existing Vectorstores")
+        existing_stores = get_available_vectorstores()
+
+        if not existing_stores:
+            st.info("No saved Vectorstores found in `data/vector_stores/`.")
+        else:
+            selected_store = st.selectbox("Select a Vectorstore to Load", existing_stores)
+
+            col_load, col_del = st.columns([1, 1])
+
+            with col_load:
+                if st.button("📥 Load Vectorstore", type="primary", use_container_width=True):
+                    with st.spinner(f"Loading '{selected_store}'..."):
+                        try:
+                            load_vectorstore_by_name(selected_store)
+                            st.success(f"Loaded **{selected_store}** successfully!")
+                        except Exception as e:
+                            st.error(f"Error loading vectorstore: {str(e)}")
+
+            with col_del:
+                if st.button("🗑️ Delete Vectorstore", use_container_width=True):
+                    target_dir = LOCAL_VECTOR_STORE_DIR.joinpath(selected_store)
+                    try:
+                        shutil.rmtree(target_dir)
+                        if st.session_state.active_vectorstore_name == selected_store:
+                            st.session_state.active_vectorstore_name = ""
+                            st.session_state.chain = None
+                            st.session_state.vector_store = None
+                        st.success(f"Deleted **{selected_store}**.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Failed to delete: {str(e)}")
+
+
+####################################################################
+#                            Main App
+####################################################################
+def main():
+    st.set_page_config(
+        page_title="RAG Chatbot with LangChain",
+        page_icon="🤖",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    init_session_state()
+    apply_custom_css()
+    render_sidebar()
+    render_main_content()
 
 
 if __name__ == "__main__":
-    chatbot()
+    main()
