@@ -819,5 +819,13 @@ def main():
     render_main_content()
 
 
+# Vercel serverless entrypoint exports
+def handler(req=None, res=None):
+    return "RAG Chatbot Application"
+
+app = handler
+application = handler
+
 if __name__ == "__main__":
     main()
+
