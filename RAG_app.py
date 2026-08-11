@@ -5,6 +5,7 @@ Production-Ready RAG Chatbot powered by LangChain, Streamlit, Chroma, OpenAI, Go
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 import os
 import glob
