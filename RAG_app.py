@@ -26,13 +26,26 @@ except ImportError:
 # Chains & Memory with fallbacks
 try:
     from langchain.chains import ConversationalRetrievalChain
-except ImportError:
-    from langchain.chains.conversational_retrieval.base import ConversationalRetrievalChain
+except (ImportError, ModuleNotFoundError, AttributeError):
+    try:
+        from langchain_community.chains import ConversationalRetrievalChain
+    except (ImportError, ModuleNotFoundError, AttributeError):
+        try:
+            from langchain.chains.conversational_retrieval.base import ConversationalRetrievalChain
+        except (ImportError, ModuleNotFoundError, AttributeError):
+            ConversationalRetrievalChain = None
 
 try:
     from langchain.memory import ConversationBufferMemory, ConversationSummaryBufferMemory
-except ImportError:
-    from langchain_community.memory import ConversationBufferMemory, ConversationSummaryBufferMemory
+except (ImportError, ModuleNotFoundError, AttributeError):
+    try:
+        from langchain_community.memory import ConversationBufferMemory, ConversationSummaryBufferMemory
+    except (ImportError, ModuleNotFoundError, AttributeError):
+        try:
+            from langchain_core.memory import ConversationBufferMemory, ConversationSummaryBufferMemory
+        except (ImportError, ModuleNotFoundError, AttributeError):
+            ConversationBufferMemory = None
+            ConversationSummaryBufferMemory = None
 
 # Document loaders
 from langchain_community.document_loaders import (
@@ -70,13 +83,28 @@ except ImportError:
 try:
     from langchain.retrievers.document_compressors import DocumentCompressorPipeline, EmbeddingsFilter
     from langchain.retrievers import ContextualCompressionRetriever
-except ImportError:
-    from langchain_community.retrievers import ContextualCompressionRetriever
+except (ImportError, ModuleNotFoundError, AttributeError):
+    try:
+        from langchain_classic.retrievers.document_compressors import DocumentCompressorPipeline, EmbeddingsFilter
+        from langchain_classic.retrievers import ContextualCompressionRetriever
+    except (ImportError, ModuleNotFoundError, AttributeError):
+        try:
+            from langchain_community.document_compressors import EmbeddingsFilter
+            from langchain_community.retrievers import ContextualCompressionRetriever
+            DocumentCompressorPipeline = None
+        except (ImportError, ModuleNotFoundError, AttributeError):
+            DocumentCompressorPipeline = None
+            EmbeddingsFilter = None
+            ContextualCompressionRetriever = None
 
 try:
     from langchain_community.document_transformers import EmbeddingsRedundantFilter, LongContextReorder
-except ImportError:
-    pass
+except (ImportError, ModuleNotFoundError, AttributeError):
+    try:
+        from langchain_classic.document_transformers import EmbeddingsRedundantFilter, LongContextReorder
+    except (ImportError, ModuleNotFoundError, AttributeError):
+        EmbeddingsRedundantFilter = None
+        LongContextReorder = None
 
 # Cohere Rerank
 try:

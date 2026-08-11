@@ -11,6 +11,7 @@ python-dotenv
 pypdf
 docx2txt
 sentence-transformers
+torchvision
 cohere
 pandas
 tiktoken
